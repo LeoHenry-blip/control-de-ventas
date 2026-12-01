@@ -1,0 +1,45 @@
+name: licoreria
+description: Licorería - módulo de inventario
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  sqflite: ^2.3.3
+  path: ^1.9.0
+  google_fonts: ^6.2.1
+  flutter_local_notifications: ^19.5.0
+  image_picker: ^1.1.2
+  path_provider: ^2.1.4
+  firebase_core: ^4.15.0
+  cloud_firestore: ^6.10.0
+  firebase_auth: ^6.7.0
+  pdf: ^3.11.1
+  printing: ^5.13.4
+
+# image 4.11.0 necesita un archive más nuevo que el 4.0.9 que quedaba bloqueado
+dependency_overrides:
+  archive: ^4.0.10
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.4
+
+# Ícono de la app (se genera con: dart run flutter_launcher_icons)
+flutter_launcher_icons:
+  android: true
+  ios: true
+  remove_alpha_ios: true
+  image_path: "assets/LOGO_APLICACION_CONTROL.png"
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/seed.sql
+    - google_fonts/
