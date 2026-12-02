@@ -1,11 +1,15 @@
 // Las pantallas no son `const` a propósito: así se reconstruyen al cambiar de tema.
 // ignore_for_file: prefer_const_constructors
+import 'dart:async';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'carrito.dart';
 import 'estilos.dart';
 import 'pantallas/ajustes_page.dart';
 import 'pantallas/estadisticas_page.dart';
+import 'pantallas/login_page.dart';
 import 'pantallas/tienda_page.dart';
+import 'sync.dart';
 import 'tiendas.dart';
 
 class LicoreriaApp extends StatelessWidget {
@@ -33,9 +37,78 @@ class LicoreriaApp extends StatelessWidget {
               child: child ?? const SizedBox.shrink(),
             );
           },
-          home: const Shell(),
+          home: const Puerta(),
         ),
       ),
+    );
+  }
+}
+
+/// Decide qué pantalla mostrar según haya o no una sesión de Firebase Auth activa.
+/// Sin sesión: `LoginPage` (obligatoria). Con sesión: `Shell`, y recién ahí se activa la
+/// sincronización entre dispositivos (antes de loguearse no se sube ni baja nada).
+/// Si Firebase no llegó a iniciarse (p. ej. sin internet nunca en este celular), se avisa y no
+/// se puede entrar: la sincronización requiere identificar quién es cada dispositivo.
+class Puerta extends StatefulWidget {
+  const Puerta({super.key});
+  @override
+  State<Puerta> createState() => _PuertaState();
+}
+
+class _PuertaState extends State<Puerta> {
+  StreamSubscription<User?>? _sesion;
+
+  @override
+  void initState() {
+    super.initState();
+    // La sincronización se activa/desactiva aquí, al cambiar la sesión, y NO dentro de build():
+    // build se ejecuta muchas veces (cambio de tema, teclado...) y no debe tener efectos.
+    try {
+      _sesion = FirebaseAuth.instance.authStateChanges().listen((u) {
+        if (u == null) {
+          Sync.detener();
+        } else {
+          Sync.iniciar();
+        }
+      });
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _sesion?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    FirebaseAuth auth;
+    try {
+      auth = FirebaseAuth.instance;
+    } catch (_) {
+      return Scaffold(
+        backgroundColor: C.surface,
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text(
+              'No se pudo iniciar la conexión. Revisa tu internet y vuelve a abrir la app.',
+              style: hanken(15, color: C.onSurfaceVar),
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+      );
+    }
+    return StreamBuilder<User?>(
+      stream: auth.authStateChanges(),
+      builder: (context, snap) {
+        if (snap.connectionState == ConnectionState.waiting) {
+          return Scaffold(backgroundColor: C.surface, body: const Center(child: CircularProgressIndicator()));
+        }
+        if (snap.data == null) return const LoginPage();
+        return const Shell();
+      },
     );
   }
 }

@@ -13,6 +13,11 @@ class Fotos {
   static Directory? _dir;
   static final _picker = ImagePicker();
 
+  /// Sube cada vez que llega una foto de otro dispositivo. Las miniaturas lo usan como parte de su llave:
+  /// una tarjeta que ya mostraba el ícono (porque el producto llegó antes que su foto) vuelve a cargar
+  /// el archivo; sin esto Flutter reutiliza el resultado fallido y la foto no aparecía hasta reiniciar.
+  static final ValueNotifier<int> version = ValueNotifier<int>(0);
+
   static bool get hayCamara =>
       !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
 
@@ -252,6 +257,7 @@ class FotoProducto extends StatelessWidget {
             ? icon
             : Image.file(
                 f,
+                key: ValueKey('${f.path}#${Fotos.version.value}'),
                 width: size,
                 height: size,
                 fit: fit,

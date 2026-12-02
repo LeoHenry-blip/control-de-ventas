@@ -48,6 +48,8 @@ class Sync {
   static int _aplicandoN = 0; // >0 mientras se escriben cambios que vienen de otro dispositivo
   static bool get _aplicando => _aplicandoN > 0;
   static bool _empujando = false;
+  static bool _pendiente = false; // hubo cambios locales mientras se subía otro lote
+  static bool _reconectando = false;
   static bool _escuchando = false;
   static Timer? _programado;
   static Timer? _reintento;
@@ -83,6 +85,9 @@ class Sync {
 
   /// Estado actual (para mostrarlo en Ajustes).
   static final ValueNotifier<SyncEstado> estado = ValueNotifier(SyncEstado.sinConfigurar);
+
+  /// Ultimo error de Firestore en texto legible (se muestra en Ajustes para saber por que no sincroniza).
+  static final ValueNotifier<String?> ultimoError = ValueNotifier<String?>(null);
 
   /// Ultima vez que se sincronizo sin error (null si nunca).
   static final ValueNotifier<DateTime?> ultima = ValueNotifier<DateTime?>(null);
@@ -124,25 +129,25 @@ class Sync {
     // Escuchas en tiempo real: los cambios de otros dispositivos se aplican al instante.
     _subs.add(raiz.collection(_tCategorias).snapshots().listen(
           (s) => _aplicarSnapshot(_tCategorias, s),
-          onError: (e) => _fallo(e),
+          onError: _falloEscucha,
         ));
     _subs.add(raiz.collection(_tProductos).snapshots().listen(
           (s) => _aplicarSnapshot(_tProductos, s),
-          onError: (e) => _fallo(e),
+          onError: _falloEscucha,
         ));
     _subs.add(raiz.collection(_tLapidas).snapshots().listen(
           (s) => _aplicarLapidas(s),
-          onError: (e) => _fallo(e),
+          onError: _falloEscucha,
         ));
     for (final t in _tablasExtra) {
       _subs.add(raiz.collection(t.nombre).snapshots().listen(
             (s) => _aplicarSnapshotExtra(t, s),
-            onError: (e) => _fallo(e),
+            onError: _falloEscucha,
           ));
     }
     _subs.add(raiz.collection(_tImagenes).snapshots().listen(
           (s) => _aplicarImagenes(s),
-          onError: (e) => _fallo(e),
+          onError: _falloEscucha,
         ));
 
     // Cambios locales -> subir (con un pequeno retraso para agrupar rafagas).
@@ -178,12 +183,23 @@ class Sync {
         for (final l in locales) {
           if (adoptados.contains(l['id']) || idsRemotos.contains(l['sync_id'])) continue;
           if (l['tienda'] != tienda || ((l['nombre'] as String?) ?? '').trim().toLowerCase() != nombre) continue;
-          await db.update(_tProductos, {'sync_id': syncId}, where: 'id = ?', whereArgs: [l['id']]);
+          await db.update(_tProductos, {'sync_id': syncId, 'updated_at': 1}, where: 'id = ?', whereArgs: [l['id']]);
           adoptados.add(l['id']);
           algo = true;
           break;
         }
       }
+      // Instalación nueva: lo que el servidor ya tiene manda. Los productos de fábrica que no
+      // existen allá (porque se borraron o se renombraron) se quitan en vez de volver a subirlos
+      // y "resucitar" en los demás celulares. Solo si el servidor tiene productos.
+      if (await Db.getConfig('base_nueva') == '1' && remotos.docs.any((d) => d.data()['deleted'] != true)) {
+        for (final l in locales) {
+          if (adoptados.contains(l['id']) || idsRemotos.contains(l['sync_id'])) continue;
+          await db.delete(_tProductos, where: 'id = ?', whereArgs: [l['id']]);
+          algo = true;
+        }
+      }
+      await Db.setConfig('base_nueva', '0');
       await Db.setConfig('sync_reconciliado', '1');
       if (algo) Db.notificarCambio();
       return true;
@@ -197,13 +213,30 @@ class Sync {
     _programado?.cancel();
     _reintento?.cancel();
     _escuchando = false;
+    _pendiente = false;
+    _reconectando = false;
+    _listo = false;
     Db.version.removeListener(_alCambiarLocal);
-    for (final s in _subs) {
+    // Se vacía la lista ANTES de esperar: si se inicia sesión otra vez enseguida, las escuchas
+    // nuevas no se pierden por culpa de este cierre.
+    final subs = List<StreamSubscription<dynamic>>.of(_subs);
+    _subs.clear();
+    for (final s in subs) {
       await s.cancel();
     }
-    _subs.clear();
-    _listo = false;
     estado.value = SyncEstado.sinConfigurar;
+  }
+
+  /// Sincroniza ya: si no estaba activa la inicia; si lo está, vuelve a subir todo (solo escribe
+  /// lo que el servidor no tenga igual o más nuevo) y reengancha las escuchas si alguna murió.
+  static Future<void> sincronizarAhora() async {
+    if (!_listo) {
+      await iniciar();
+      return;
+    }
+    await Db.setConfig('sync_ultimo_push', '0');
+    if (!_escuchando && !_reconectando) await _conectar();
+    await empujar();
   }
 
   // ---------- Disparadores ----------
@@ -215,14 +248,50 @@ class Sync {
 
   static void _fallo(Object e) {
     debugPrint('Sync: error de Firestore: $e');
-    estado.value = SyncEstado.sinConexion;
+    ultimoError.value = _legible(e);
+    estado.value = _sinPermiso(e) ? SyncEstado.error : SyncEstado.sinConexion;
+  }
+
+  static bool _sinPermiso(Object e) =>
+      e is FirebaseException && (e.code == 'permission-denied' || e.code == 'unauthenticated');
+
+  static String _legible(Object e) => e is FirebaseException ? '${e.code}: ${e.message ?? ''}' : '$e';
+
+  /// Cuando una escucha en tiempo real falla Firestore la CIERRA para siempre; antes la app seguía
+  /// creyendo que escuchaba y el inventario dejaba de llegar hasta reiniciarla. Ahora se vuelven
+  /// a crear todas las escuchas a los pocos segundos.
+  static void _falloEscucha(Object e) {
+    _fallo(e);
+    _reconectar();
+  }
+
+  static void _reconectar() {
+    if (!_listo || _reconectando) return;
+    _reconectando = true;
+    _programado?.cancel();
+    _reintento?.cancel();
+    Db.version.removeListener(_alCambiarLocal);
+    for (final s in _subs) {
+      s.cancel();
+    }
+    _subs.clear();
+    _escuchando = false;
+    _reintento = Timer(const Duration(seconds: 10), () {
+      _reconectando = false;
+      _conectar();
+    });
   }
 
   // ---------- Subida (push) ----------
   /// Sube todo el inventario y las categorias locales + las lapidas. Seguro llamarlo a mano.
   static Future<void> empujar() async {
     final fs = _fs;
-    if (fs == null || !_listo || _empujando) return;
+    if (fs == null || !_listo) return;
+    if (_empujando) {
+      // Antes este cambio se perdía hasta la siguiente modificación: ahora se sube al terminar el lote actual.
+      _pendiente = true;
+      return;
+    }
     if (!_escuchando) {
       await _conectar(); // al terminar vuelve a llamar a empujar()
       return;
@@ -291,6 +360,7 @@ class Sync {
 
       await Db.setConfig('sync_ultimo_push', '$inicio');
       ultima.value = DateTime.now();
+      ultimoError.value = null;
       estado.value = SyncEstado.alDia;
     } catch (e) {
       debugPrint('Sync: no se pudo subir: $e');
@@ -299,6 +369,10 @@ class Sync {
       _reintento = Timer(const Duration(seconds: 30), empujar); // se reintenta solo
     } finally {
       _empujando = false;
+    }
+    if (_pendiente && _listo) {
+      _pendiente = false;
+      unawaited(empujar());
     }
   }
 
@@ -357,7 +431,10 @@ class Sync {
         debugPrint('Sync: no se pudo guardar la foto $nombre: $e');
       }
     }
-    if (algo) Db.notificarCambio();
+    if (algo) {
+      Fotos.version.value++; // las tarjetas que mostraban el ícono vuelven a intentar cargar la foto
+      Db.notificarCambio();
+    }
   }
 
   // ---------- Bajada (pull) ----------
@@ -381,6 +458,8 @@ class Sync {
         for (final d in cambios) {
           if (await _aplicarProducto(db, d)) algo = true;
         }
+        // Un producto nuevo puede ser el que esperaban ventas o reinversiones llegadas antes.
+        if (await _reintentarHuerfanas(db)) algo = true;
       }
       if (algo) {
         ultima.value = DateTime.now();
@@ -410,6 +489,7 @@ class Sync {
         final tabla = data['tabla'] as String? ?? '';
         final syncId = data['sync_id'] as String? ?? '';
         final updated = (data['updated_at'] as num?)?.toInt() ?? 0;
+        Db.verReloj(updated);
         if (!_tablasConocidas.contains(tabla)) continue;
         final table = tabla;
         // Se recuerda la lápida también en este equipo: así un documento viejo que llegue después
@@ -464,6 +544,7 @@ class Sync {
     final syncId = (data['sync_id'] as String?) ?? d.id;
     if (syncId.isEmpty) return false;
     final updated = (data['updated_at'] as num?)?.toInt() ?? 0;
+    Db.verReloj(updated);
     final local = await db.query(_tCategorias, where: 'sync_id = ?', whereArgs: [syncId]);
     final valores = <String, Object?>{
       'nombre': data['nombre'] ?? '',
@@ -511,6 +592,7 @@ class Sync {
     final syncId = (data['sync_id'] as String?) ?? d.id;
     if (syncId.isEmpty) return false;
     final updated = (data['updated_at'] as num?)?.toInt() ?? 0;
+    Db.verReloj(updated);
     final local = await db.query(_tProductos, where: 'sync_id = ?', whereArgs: [syncId]);
 
     // Resolver categoria por sync_id; si no existe localmente, sin categoria (se re-vincula al llegar).
@@ -587,11 +669,14 @@ class Sync {
         final data = d.data();
         if (data == null) continue;
         if (data['deleted'] == true) {
+          _huerfanas.remove('${t.nombre}/${data['sync_id']}');
           if (await _borrarFilaExtra(db, t, data)) algo = true;
           continue;
         }
         if (await _aplicarFilaExtra(db, t, data)) algo = true;
       }
+      // Filas que esperaban a su producto o reinversión (llegaron antes) y ahora ya pueden entrar.
+      if (await _reintentarHuerfanas(db)) algo = true;
       if (algo) {
         ultima.value = DateTime.now();
         estado.value = SyncEstado.alDia;
@@ -611,6 +696,7 @@ class Sync {
     final syncId = data['sync_id'] as String?;
     if (syncId == null || syncId.isEmpty) return false;
     final updated = (data['updated_at'] as num?)?.toInt() ?? 0;
+    Db.verReloj(updated);
     final local = await db.query(t.nombre, columns: ['id', 'updated_at'], where: 'sync_id = ?', whereArgs: [syncId]);
     if (local.isEmpty) return false;
     if (updated < ((local.first['updated_at'] as num?)?.toInt() ?? 0)) return false;
@@ -618,23 +704,45 @@ class Sync {
     return true;
   }
 
+  /// Filas de tablas "extra" que llegaron antes que el producto o la reinversión a la que apuntan.
+  /// Antes se descartaban para siempre: en un celular nuevo, ventas y reinversiones podrían llegar
+  /// antes que sus productos y no entrar nunca (historial incompleto, ganancia neta distinta).
+  static final Map<String, (_TablaExtra, Map<String, dynamic>)> _huerfanas = {};
+
+  static Future<bool> _reintentarHuerfanas(Database db) async {
+    if (_huerfanas.isEmpty) return false;
+    var algo = false;
+    for (final e in List.of(_huerfanas.values)) {
+      if (await _aplicarFilaExtra(db, e.$1, e.$2)) algo = true;
+    }
+    return algo;
+  }
+
   /// Aplica un documento remoto de una tabla "extra": resuelve sus referencias (fks) al id local
-  /// correspondiente por sync_id. Si alguna referencia aún no llegó a este equipo, se descarta por
-  /// ahora (una próxima sincronización de esa fila la volverá a traer).
+  /// correspondiente por sync_id. Si alguna referencia aún no llegó a este equipo, queda en espera
+  /// ([_huerfanas]) y se reintenta cuando llegue el producto o la reinversión.
   static Future<bool> _aplicarFilaExtra(Database db, _TablaExtra t, Map<String, dynamic> data) async {
     final syncId = data['sync_id'] as String?;
     if (syncId == null || syncId.isEmpty) return false;
+    final clave = '${t.nombre}/$syncId';
     final updated = (data['updated_at'] as num?)?.toInt() ?? 0;
+    Db.verReloj(updated);
     final local = await db.query(t.nombre, where: 'sync_id = ?', whereArgs: [syncId]);
     if (local.isEmpty) {
       // Si esta fila ya se borró aquí (lápida igual o más nueva), no se vuelve a insertar.
       final lapida = await db.query('sync_tombstones',
           columns: ['updated_at'], where: 'tabla = ? AND sync_id = ?', whereArgs: [t.nombre, syncId]);
-      if (lapida.isNotEmpty && ((lapida.first['updated_at'] as num?)?.toInt() ?? 0) >= updated) return false;
+      if (lapida.isNotEmpty && ((lapida.first['updated_at'] as num?)?.toInt() ?? 0) >= updated) {
+        _huerfanas.remove(clave);
+        return false;
+      }
     }
     if (local.isNotEmpty) {
       final localUpdated = (local.first['updated_at'] as num?)?.toInt() ?? 0;
-      if (updated <= localUpdated) return false;
+      if (updated <= localUpdated) {
+        _huerfanas.remove(clave);
+        return false;
+      }
     }
     final valores = <String, Object?>{
       for (final c in t.campos) c: data[c],
@@ -644,11 +752,15 @@ class Sync {
     for (final fk in t.fks) {
       final (localCol, syncCol, destino) = fk;
       final destSync = data[syncCol] as String?;
-      if (destSync == null || destSync.isEmpty) return false; // referencia obligatoria sin llegar aún
+      if (destSync == null || destSync.isEmpty) return false; // referencia obligatoria que nunca va a llegar
       final d = await db.query(destino, columns: ['id'], where: 'sync_id = ?', whereArgs: [destSync]);
-      if (d.isEmpty) return false; // el producto o la reinversión aún no llegó a este equipo
+      if (d.isEmpty) {
+        _huerfanas[clave] = (t, data); // el producto o la reinversión aún no llegó: se reintenta luego
+        return false;
+      }
       valores[localCol] = d.first['id'] as int;
     }
+    _huerfanas.remove(clave);
     if (local.isEmpty) {
       await db.insert(t.nombre, valores);
     } else {

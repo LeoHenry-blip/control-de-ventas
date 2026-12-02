@@ -25,7 +25,20 @@ class Db {
 
   /// Momento de la última modificación, en milisegundos. Se usa para resolver conflictos
   /// entre dispositivos (gana el cambio más reciente).
-  static int ahoraMs() => DateTime.now().millisecondsSinceEpoch;
+  /// Reloj que nunca retrocede y que adelanta a cualquier cambio remoto ya visto: si la hora de este
+  /// celular va atrasada respecto a la del otro, un cambio hecho aquí DESPUÉS de ver el del otro igual
+  /// queda como más reciente (antes perdía la comparación y no se sincronizaba).
+  static int _reloj = 0;
+  static int ahoraMs() {
+    final n = DateTime.now().millisecondsSinceEpoch;
+    _reloj = n > _reloj ? n : _reloj + 1;
+    return _reloj;
+  }
+
+  /// La sincronización avisa aquí de cada marca de tiempo que llega de otro dispositivo.
+  static void verReloj(int ms) {
+    if (ms > _reloj) _reloj = ms;
+  }
 
   static final _azar = Random.secure();
   static const _hex = '0123456789abcdef';
@@ -73,6 +86,17 @@ class Db {
         for (final s in limpio.split(';')) {
           if (s.trim().isNotEmpty) await db.execute(s);
         }
+        // El historial de ejemplo (ventas, reinversiones y retiros de enero-febrero) NO se carga en una
+        // instalación nueva: ese historial ya vive en la nube y baja solo al iniciar sesión. Si cada
+        // celular nuevo lo creara por su cuenta (con ids propios), se duplicaría en todos los equipos:
+        // ventas dobles, reinversiones dobles y retiros repetidos que dejaban la ganancia neta en negativo.
+        for (final t in ['reinversiones_detalle', 'reinversiones', 'ventas', 'ganancias_recogidas']) {
+          await db.execute('DELETE FROM $t');
+        }
+        // Marca de "instalación nueva": la primera sincronización la usa para quitar los productos de
+        // fábrica que ya no existen en la nube (en vez de volver a subirlos).
+        await db.execute('CREATE TABLE IF NOT EXISTS config (clave TEXT PRIMARY KEY, valor TEXT)');
+        await db.insert('config', {'clave': 'base_nueva', 'valor': '1'});
       },
     );
     return _db!;
@@ -872,8 +896,12 @@ class Db {
 
   /// Ganancia neta disponible de una tienda: toda la ganancia generada menos lo que ya se retiró.
   /// Es lo que se muestra en la tarjeta del Historial y el tope para un nuevo retiro.
-  static Future<double> gananciaNetaDisponible(String tienda) async =>
-      (await _gananciaGenerada(tienda)) - (await totalRetirado(tienda));
+  /// Nunca devuelve un número negativo (se muestra 0); el valor real, para diagnosticar, está en
+  /// [diagnosticoHistorial].
+  static Future<double> gananciaNetaDisponible(String tienda) async {
+    final neta = (await _gananciaGenerada(tienda)) - (await totalRetirado(tienda));
+    return neta < 0 ? 0 : neta;
+  }
 
   /// DIAGNÓSTICO TEMPORAL (solo lectura): explica por qué la ganancia neta sale negativa y detecta
   /// líneas de reinversión repetidas. Se puede quitar cuando los dos errores estén resueltos.
@@ -902,7 +930,21 @@ class Db {
            JOIN sync_tombstones t ON t.tabla = 'reinversiones_detalle' AND t.sync_id = d.sync_id
            WHERE r.tienda = ?''',
         [tienda]);
+    Future<int> repetidas(String sql) async =>
+        ((await db.rawQuery(sql, [tienda])).first['d'] as num?)?.toInt() ?? 0;
+    final dupVentas = await repetidas(
+        '''SELECT COALESCE(SUM(n - 1), 0) AS d FROM (SELECT COUNT(*) AS n FROM ventas WHERE tienda = ?
+           GROUP BY COALESCE(producto_sync_id, ''), fecha, cantidad, total HAVING COUNT(*) > 1)''');
+    final dupRetiros = await repetidas(
+        '''SELECT COALESCE(SUM(n - 1), 0) AS d FROM (SELECT COUNT(*) AS n FROM ganancias_recogidas WHERE tienda = ?
+           GROUP BY fecha, monto, COALESCE(nota, '') HAVING COUNT(*) > 1)''');
+    final dupReinv = await repetidas(
+        '''SELECT COALESCE(SUM(n - 1), 0) AS d FROM (SELECT COUNT(*) AS n FROM reinversiones WHERE tienda = ?
+           GROUP BY fecha, monto, COALESCE(observacion, '') HAVING COUNT(*) > 1)''');
     return {
+      'dupVentas': dupVentas,
+      'dupRetiros': dupRetiros,
+      'dupReinversiones': dupReinv,
       'generada': generada,
       'retirado': retirado,
       'neta': generada - retirado,
@@ -913,6 +955,67 @@ class Db {
       'repetidas': [for (final f in dup) 'Reinversión #${f['rid']}: ${f['producto']} ×${f['n']}'],
       'lineasConLapida': (conLapida.first['n'] as num?)?.toInt() ?? 0,
     };
+  }
+
+  /// Quita los registros repetidos de una tienda (misma fecha al segundo, mismo monto y mismo producto /
+  /// nota), dejando el de menor sync_id: así todos los celulares conservan el mismo. Cada borrado deja
+  /// lápida para que también se borre en los demás equipos. No toca el stock. Devuelve cuántos quitó.
+  static Future<int> quitarDuplicados(String tienda) async {
+    final db = await get();
+    var n = 0;
+    await db.transaction((txn) async {
+      Future<void> lapida(String tabla, Object? syncId) async {
+        if (syncId is String && syncId.isNotEmpty) {
+          await txn.insert('sync_tombstones', {'tabla': tabla, 'sync_id': syncId, 'updated_at': ahoraMs()},
+              conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+      }
+
+      final ventas = await txn.rawQuery(
+          '''SELECT v.id, v.sync_id FROM ventas v WHERE v.tienda = ? AND EXISTS (
+               SELECT 1 FROM ventas w WHERE w.tienda = v.tienda AND w.fecha = v.fecha
+                 AND w.cantidad = v.cantidad AND w.total = v.total
+                 AND COALESCE(w.producto_sync_id, '') = COALESCE(v.producto_sync_id, '')
+                 AND w.sync_id < v.sync_id)''',
+          [tienda]);
+      for (final f in ventas) {
+        await lapida('ventas', f['sync_id']);
+        await txn.delete('ventas', where: 'id = ?', whereArgs: [f['id']]);
+        n++;
+      }
+
+      final retiros = await txn.rawQuery(
+          '''SELECT g.id, g.sync_id FROM ganancias_recogidas g WHERE g.tienda = ? AND EXISTS (
+               SELECT 1 FROM ganancias_recogidas w WHERE w.tienda = g.tienda AND w.fecha = g.fecha
+                 AND w.monto = g.monto AND COALESCE(w.nota, '') = COALESCE(g.nota, '')
+                 AND w.sync_id < g.sync_id)''',
+          [tienda]);
+      for (final f in retiros) {
+        await lapida('ganancias_recogidas', f['sync_id']);
+        await txn.delete('ganancias_recogidas', where: 'id = ?', whereArgs: [f['id']]);
+        n++;
+      }
+
+      final reinv = await txn.rawQuery(
+          '''SELECT r.id, r.sync_id FROM reinversiones r WHERE r.tienda = ? AND EXISTS (
+               SELECT 1 FROM reinversiones w WHERE w.tienda = r.tienda AND w.fecha = r.fecha
+                 AND w.monto = r.monto AND COALESCE(w.observacion, '') = COALESCE(r.observacion, '')
+                 AND w.sync_id < r.sync_id)''',
+          [tienda]);
+      for (final f in reinv) {
+        final detalle = await txn.query('reinversiones_detalle',
+            columns: ['id', 'sync_id'], where: 'reinversion_id = ?', whereArgs: [f['id']]);
+        for (final d in detalle) {
+          await lapida('reinversiones_detalle', d['sync_id']);
+        }
+        await txn.delete('reinversiones_detalle', where: 'reinversion_id = ?', whereArgs: [f['id']]);
+        await lapida('reinversiones', f['sync_id']);
+        await txn.delete('reinversiones', where: 'id = ?', whereArgs: [f['id']]);
+        n++;
+      }
+    });
+    if (n > 0) _cambio();
+    return n;
   }
 
   /// Registra un retiro de ganancias (se descuenta de [gananciaNetaDisponible]).

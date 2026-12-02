@@ -323,8 +323,12 @@ class _MovimientosPageState extends State<MovimientosPage> with RecargaVisible<M
     final d = await Db.diagnosticoHistorial(widget.tienda.id);
     if (!mounted) return;
     final repetidas = (d['repetidas'] as List).cast<String>();
+    final dupV = (d['dupVentas'] as num?)?.toInt() ?? 0;
+    final dupR = (d['dupRetiros'] as num?)?.toInt() ?? 0;
+    final dupI = (d['dupReinversiones'] as num?)?.toInt() ?? 0;
+    final hayDup = dupV + dupR + dupI > 0;
     String b(Object? v) => bs((v as num?) ?? 0);
-    await showDialog<void>(
+    final quitar = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: C.lowest,
@@ -340,6 +344,10 @@ class _MovimientosPageState extends State<MovimientosPage> with RecargaVisible<M
             Text('${d['ventas']} ventas, ${d['ventasNegativas']} con ganancia negativa (${b(d['sumaNegativas'])})',
                 style: hanken(13)),
             const SizedBox(height: 10),
+            Text('REGISTROS REPETIDOS', style: hanken(11, w: FontWeight.w700, color: C.onSurfaceVar)),
+            Text('Ventas: $dupV · Retiros: $dupR · Reinversiones: $dupI',
+                style: hanken(13, color: hayDup ? C.error : null)),
+            const SizedBox(height: 10),
             Text('REINVERSIONES', style: hanken(11, w: FontWeight.w700, color: C.onSurfaceVar)),
             Text('Líneas ya borradas que siguen guardadas: ${d['lineasConLapida']}', style: hanken(13)),
             if (repetidas.isEmpty)
@@ -348,9 +356,26 @@ class _MovimientosPageState extends State<MovimientosPage> with RecargaVisible<M
               for (final r in repetidas) Text(r, style: hanken(13, color: C.error)),
           ]),
         ),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cerrar'))],
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cerrar')),
+          if (hayDup)
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: C.error),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Quitar repetidos'),
+            ),
+        ],
       ),
     );
+    if (quitar == true) {
+      try {
+        final n = await Db.quitarDuplicados(widget.tienda.id);
+        if (mounted) _msg('Se quitaron $n registros repetidos');
+        await _cargar();
+      } catch (e) {
+        if (mounted) _msg('No se pudo limpiar: $e', error: true);
+      }
+    }
   }
 
   // ---------- Formato ----------

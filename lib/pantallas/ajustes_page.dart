@@ -1,4 +1,5 @@
 ﻿import 'dart:io';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import '../db.dart';
 import '../estilos.dart';
@@ -72,6 +73,12 @@ Future<void> abrirAjustes(BuildContext context, [String? tienda]) async {
           subtitle: const Text('Ventas, movimientos y reinversiones. Los productos y vendedores se conservan'),
           onTap: () => Navigator.pop(ctx, 'borrar'),
         ),
+        ListTile(
+          leading: Icon(Icons.logout, color: C.onSurfaceVar),
+          title: const Text('Cerrar sesión'),
+          subtitle: Text(FirebaseAuth.instance.currentUser?.email ?? ''),
+          onTap: () => Navigator.pop(ctx, 'salir'),
+        ),
         const SizedBox(height: 8),
       ]),
   );
@@ -96,6 +103,8 @@ Future<void> abrirAjustes(BuildContext context, [String? tienda]) async {
     await _qrCobro(context);
   } else if (r == 'borrar') {
     await _borrarRegistros(context);
+  } else if (r == 'salir') {
+    await _cerrarSesion(context);
   }
 }
 
@@ -237,6 +246,15 @@ Future<void> _sincronizacion(BuildContext context) async {
                     const SizedBox(height: 4),
                     Text('Última sincronización: ${_fmtSync(u)}', style: hanken(12, color: C.onSurfaceVar)),
                   ],
+                  ValueListenableBuilder<String?>(
+                    valueListenable: Sync.ultimoError,
+                    builder: (_, err, __) => err == null
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: Text('Detalle: $err', style: hanken(12, color: C.error)),
+                          ),
+                  ),
                 ]),
               ),
             ),
@@ -246,12 +264,10 @@ Future<void> _sincronizacion(BuildContext context) async {
               height: 48,
               child: FilledButton.icon(
                 style: FilledButton.styleFrom(backgroundColor: C.primary, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))),
-                onPressed: Sync.activa
-                    ? () async {
-                        await Sync.empujar();
-                        setS(() {});
-                      }
-                    : null,
+                onPressed: () async {
+                  await Sync.sincronizarAhora();
+                  setS(() {});
+                },
                 icon: const Icon(Icons.sync, color: Colors.white),
                 label: Text('Sincronizar ahora', style: hanken(15, w: FontWeight.w600, color: Colors.white)),
               ),
@@ -553,5 +569,31 @@ Future<void> _borrarRegistros(BuildContext context) async {
     if (context.mounted) Toast.mostrar(context, 'Registros borrados');
   } catch (e) {
     if (context.mounted) Toast.mostrar(context, 'No se pudo borrar: $e', error: true);
+  }
+}
+
+/// Cierra la sesión: la app vuelve sola a la pantalla de login (lo decide `Puerta` en app.dart).
+Future<void> _cerrarSesion(BuildContext context) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      backgroundColor: C.lowest,
+      title: Text('Cerrar sesión', style: hanken(18, w: FontWeight.w600)),
+      content: const Text('Tendrás que volver a iniciar sesión con tu correo y contraseña.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: C.error),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Cerrar sesión'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  try {
+    await FirebaseAuth.instance.signOut();
+  } catch (e) {
+    if (context.mounted) Toast.mostrar(context, 'No se pudo cerrar sesión: $e', error: true);
   }
 }
